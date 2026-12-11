@@ -1,14 +1,17 @@
 use core::fmt;
 use std::cell::RefCell;
 
+#[cfg(feature = "kex-dh")]
 use client::GexParams;
 use log::debug;
+#[cfg(feature = "kex-dh")]
 use num_bigint::BigUint;
-use ssh_encoding::Encode;
+use ssh_encoding::{Decoder, Encode};
 use ssh_key::Algorithm;
 
 use super::*;
 use crate::helpers::sign_with_hash_alg;
+#[cfg(feature = "kex-dh")]
 use crate::kex::dh::biguint_to_mpint;
 use crate::kex::{KEXES, KexAlgorithm, KexAlgorithmImplementor, KexCause};
 use crate::keys::key::PrivateKeyWithHashAlg;
@@ -24,6 +27,7 @@ thread_local! {
 #[allow(clippy::large_enum_variant)]
 enum ServerKexState {
     Created,
+    #[cfg(feature = "kex-dh")]
     WaitingForGexRequest {
         names: Names,
         kex: KexAlgorithm,
@@ -53,6 +57,7 @@ impl Debug for ServerKex {
             ServerKexState::Created => {
                 s.field("state", &"created");
             }
+            #[cfg(feature = "kex-dh")]
             ServerKexState::WaitingForGexRequest { .. } => {
                 s.field("state", &"waiting for GEX request");
             }
@@ -83,12 +88,31 @@ impl ServerKex {
         }
     }
 
+    /// `Created` is "our KEXINIT is out, the peer's has not arrived".
+    pub fn peer_kexinit_received(&self) -> bool {
+        !matches!(self.state, ServerKexState::Created)
+    }
+
     pub fn strict_kex(&self) -> bool {
         match self.state {
             ServerKexState::Created => false,
-            ServerKexState::WaitingForGexRequest { ref names, .. }
-            | ServerKexState::WaitingForDhInit { ref names, .. } => names.strict_kex(),
+            #[cfg(feature = "kex-dh")]
+            ServerKexState::WaitingForGexRequest { ref names, .. } => names.strict_kex(),
+            ServerKexState::WaitingForDhInit { ref names, .. } => names.strict_kex(),
             ServerKexState::WaitingForNewKeys { ref newkeys } => newkeys.names.strict_kex(),
+        }
+    }
+
+    /// A wrong `first_kex_packet_follows` guess was ignored in this exchange, so the peer's packets
+    /// after KEXINIT sit one sequence number later than the strict-kex order expects (RFC 4253 §7.1
+    /// requires the guess to be ignored and the correct packet to follow).
+    pub fn guess_ignored(&self) -> bool {
+        match self.state {
+            ServerKexState::Created => false,
+            #[cfg(feature = "kex-dh")]
+            ServerKexState::WaitingForGexRequest { ref names, .. } => names.guessed_ignored,
+            ServerKexState::WaitingForDhInit { ref names, .. } => names.guessed_ignored,
+            ServerKexState::WaitingForNewKeys { ref newkeys } => newkeys.names.guessed_ignored,
         }
     }
 
@@ -103,7 +127,8 @@ impl ServerKex {
         mut self,
         input: Option<&mut IncomingSshPacket>,
         output: &mut PacketWriter,
-        handler: &mut H,
+        // Only the DH-GEX branch consults the handler.
+        #[cfg_attr(not(feature = "kex-dh"), allow(unused_variables))] handler: &mut H,
     ) -> Result<KexProgress<Self>, H::Error> {
         match self.state {
             ServerKexState::Created => {
@@ -156,14 +181,22 @@ impl ServerKex {
 
                     return Ok(KexProgress::Done {
                         server_host_certificate: None,
+                        agent_session_binding: None,
                         newkeys,
                         server_host_key: None,
                     });
                 }
 
+                // Without the `kex-dh` feature no kex algorithm is DH-GEX,
+                // so the GEX request state is unreachable and compiled out.
+                #[cfg(feature = "kex-dh")]
                 if kex.is_dh_gex() {
                     self.state = ServerKexState::WaitingForGexRequest { names, kex };
                 } else {
+                    self.state = ServerKexState::WaitingForDhInit { names, kex };
+                }
+                #[cfg(not(feature = "kex-dh"))]
+                {
                     self.state = ServerKexState::WaitingForDhInit { names, kex };
                 }
 
@@ -172,6 +205,7 @@ impl ServerKex {
                     reset_seqn: false,
                 })
             }
+            #[cfg(feature = "kex-dh")]
             ServerKexState::WaitingForGexRequest { names, mut kex } => {
                 let Some(input) = input else {
                     return Err(Error::KexInit)?;
@@ -185,7 +219,7 @@ impl ServerKex {
                 }
 
                 #[allow(clippy::indexing_slicing)] // length checked
-                let mut r = &input.buffer[1..];
+                let mut r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
                 let gex_params = GexParams::decode(&mut r)?;
                 ensure_end(&r)?;
                 debug!("client requests a gex group: {gex_params:?}");
@@ -224,8 +258,11 @@ impl ServerKex {
 
                 if names.ignore_guessed {
                     // Ignore the next packet if (1) it follows and (2) it's not the correct guess.
+                    // Dropbear always guesses (its list starts with kexguess2@matt.ucc.asn.au), so with
+                    // strict kex its real KEX_ECDH_INIT then arrives at sequence number 2; see `guess_ignored`.
                     debug!("ignoring guessed kex");
                     names.ignore_guessed = false;
+                    names.guessed_ignored = true;
                     self.state = ServerKexState::WaitingForDhInit { names, kex };
                     return Ok(KexProgress::NeedsReply {
                         kex: self,
@@ -247,7 +284,7 @@ impl ServerKex {
                 }
 
                 #[allow(clippy::indexing_slicing)] // length checked
-                let mut r = &input.buffer[1..];
+                let mut r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
 
                 self.exchange
                     .client_ephemeral
@@ -386,12 +423,13 @@ impl ServerKex {
                     return Err(Error::Kex.into());
                 }
                 #[allow(clippy::indexing_slicing, reason = "checked")]
-                let r = &input.buffer[1..];
+                let r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
                 ensure_end(&r)?;
 
                 debug!("new keys received");
                 Ok(KexProgress::Done {
                     server_host_certificate: None,
+                    agent_session_binding: None,
                     newkeys,
                     server_host_key: None,
                 })
@@ -415,7 +453,8 @@ fn compute_keys(
     let c = kex.compute_keys(
         session_id_ref,
         &hash,
-        names.cipher,
+        names.client_cipher,
+        names.server_cipher,
         names.client_mac,
         names.server_mac,
         true,
